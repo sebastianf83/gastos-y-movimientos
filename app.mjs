@@ -15,6 +15,38 @@ function quickVoice(line){
  const converted=interpretVoice('Gasté '+n+' en '+title+(method?' '+method:''));
  return converted.kind==='expense'&&amount(converted.value)>0&&!converted.needsReview.length?{...converted,currency}:v;
 }
+const categories=[
+ ['Alimentos',/\b(?:verduleria|carniceria|supermercado|almacen|panaderia|comida|restaurante|cafe|kiosco|heladeria|rotiseria|delivery|pizzeria)\b/],
+ ['Servicios',/\b(?:metrogas|edenor|edesur|aysa|luz|gas|agua|internet|expensas|telefono)\b/],
+ ['Educación',/\b(?:colegio|escuela|ingles|instituto|matricula escolar|cuota escolar)\b/],
+ ['Seguros',/\b(?:seguro|poliza|aseguradora)\b/],
+ ['Salud',/\b(?:farmacia|remedio|medicamento|dentista|odontologo|medico|consulta medica|osde|prepaga|laboratorio)\b/],
+ ['Transporte',/\b(?:nafta|combustible|estacionamiento|peaje|taxi|uber|cabify|subte|colectivo|remis)\b/],
+ ['Suscripciones',/\b(?:netflix|spotify|suscripcion|disney plus|google one)\b/],
+ ['Personal',/\b(?:peluqueria|barberia|ropa|zapatillas|libreria)\b/]
+];
+const financialKind=k=>['expense','income','refund','internal'].includes(k);
+function organized(line){
+ let text=line.trim().replace(/[.!?]+$/,'');
+ const norm=clean(text);
+ const explicitMethod=text.match(/\s+(?:en efectivo|por transferencia|por pix|con (?:tarjeta(?: de (?:cr[eé]dito|d[eé]bito))?|d[eé]bito|cr[eé]dito|visa|mastercard|amex|efectivo))$/i);
+ const methods={'en efectivo':'Efectivo','con efectivo':'Efectivo','por transferencia':'Transferencia','por pix':'Pix','con debito':'Débito','con credito':'Crédito','con tarjeta de debito':'Débito','con tarjeta de credito':'Crédito','con tarjeta':'Tarjeta','con visa':'Visa','con mastercard':'Mastercard','con amex':'Amex'};
+ let method=''; if(explicitMethod){const name=clean(explicitMethod[0]);method=methods[name]||explicitMethod[0].trim().slice(4);text=text.slice(0,explicitMethod.index);}
+ const yesterday=/\bayer\b/i.test(text)&&!/\b(?:hoy|ma[ñn]ana|anteayer)\b|\d{1,2}[/-]\d{1,2}/i.test(text);
+ if(yesterday)text=text.replace(/\bayer\b/gi,'').trim().replace(/\s+/g,' ');
+ let v=quickVoice(text);
+ if(!v.kind&&/^(?:tengo que\s+|hay que\s+)?(?:pagar|comprar|llamar|enviar|buscar|retirar|llevar)\s+/i.test(text)){
+   v=interpretVoice('Tarea '+text.replace(/^(?:tengo que|hay que)\s+/i,''));
+ }else if(!v.kind&&/\b(?:a las?|a la)\s+\d{1,2}\b/.test(norm)&&/\b(?:dentista|turno|reunion|medico|cena|almuerzo|cumpleanos|partido|entrenamiento)\b/.test(norm)){
+   v=interpretVoice('Agendá '+text);
+ }
+ if(v.kind==='expense'&&/\b(?:resumen (?:de (?:la )?)?(?:tarjeta|visa|mastercard|amex)|entre (?:mis|mis propias) cuentas|a (?:mi|mi propia) cuenta)\b/.test(norm))v={...v,kind:'internal'};
+ if(!financialKind(v.kind))return {...v,choices:[]};
+ if(yesterday&&v.date){const dt=new Date(v.date+'T12:00:00Z');dt.setUTCDate(dt.getUTCDate()-1);v={...v,date:dt.toISOString().slice(0,10)};}
+ const matches=categories.filter(([,rx])=>rx.test(clean(v.title))).map(([name])=>name);
+ const choices=['expense','refund'].includes(v.kind)?matches:[];
+ return {...v,method:method||v.method,category:v.kind==='internal'?'Movimiento interno':v.kind==='income'?'Ingresos':choices.length===1?choices[0]:'Sin clasificar',choices};
+}
 function createDictation({Factory,onText,onFinish,onStatus,onListening=()=>{},setTimer=setTimeout,clearTimer=clearTimeout}){
  let session=null;
  const merged=s=>[...s.pieces,...s.items.values()].map(x=>typeof x==='string'?x:x.text).filter(Boolean).join(' ').trim();
@@ -23,9 +55,9 @@ function createDictation({Factory,onText,onFinish,onStatus,onListening=()=>{},se
  function stop(submit=true){const s=session;if(!s||s.closing)return;s.closing=true;s.submit=submit;clear(s);s.finish=setTimer(()=>finish(s,submit),420);if(!submit){try{s.rec?.abort()}catch{}finish(s,false);return;}try{if(s.rec)s.rec.stop();else finish(s,true);}catch{finish(s,true);}}
  function armSilence(s,afterSpeech=false){
   if(s.silence!=null)clearTimer(s.silence);
-  const text=merged(s), parsed=quickVoice(text);
+  const text=merged(s), parsed=organized(text);
   const ready=parsed.kind&&!parsed.needsReview.length && (parsed.kind!=='event'||parsed.time);
-  const delay=ready?(afterSpeech?800:1350):(afterSpeech?1450:2200);
+  const delay=ready?(afterSpeech?620:1050):(afterSpeech?1350:2050);
   s.silence=setTimer(()=>{s.silence=null;if(session===s)stop(true);},delay);
  }
  function startCycle(s){
@@ -57,7 +89,7 @@ function createDictation({Factory,onText,onFinish,onStatus,onListening=()=>{},se
    const batch=[...s.items.values()].map(x=>x.text).filter(Boolean).join(' ');
    if(batch){s.pieces.push(batch);s.hadInterim ||= [...s.items.values()].some(x=>!x.final);}
    s.items.clear();onText(merged(s));
-   const ready=quickVoice(merged(s));
+   const ready=organized(merged(s));
    if(batch&&!s.hadInterim&&ready.kind&&!ready.needsReview.length){if(s.silence==null)armSilence(s,true);return;}
    if(s.cycles>=4){stop(true);return;}
    s.restart=setTimer(()=>{s.restart=null;startCycle(s);},150);
@@ -96,7 +128,7 @@ function addToDemo({kind,title,date,time,method,value,currency,category}){
  const id='manual-'+(++serial),item={id,title,date,time,kind,done:false};
  if(kind==='task'||kind==='note'){tasks.push(item);view='tasks';return;}
  if(kind==='event'){agenda.push(item);view='agenda';return;}
- if(!['expense','income','refund'].includes(kind))throw Error('Elegí un tipo de registro.');
+ if(!financialKind(kind))throw Error('Elegí un tipo de registro.');
  const n=amount(value);if(n===null||n<=0)throw Error('Ingresá un importe mayor a cero.');
  if(!['ARS','USD'].includes(currency))throw Error('Elegí una moneda válida.');
  month=monthOf(date);query='';ccy=currency;
@@ -121,6 +153,12 @@ function spendMix(rs){
  const legend=amounts.map((v,i)=>v?'<div><i class="dot d'+i+'"></i>'+labels[i]+' <b>'+esc(fmt(v))+'</b> <small>('+Math.round(100*v/sum)+'%)</small></div>':'').join('');
  return '<section class="card"><h2>Cómo pagaste en pesos</h2>'+(sum?'<div class="mix"><svg viewBox="0 0 110 110" role="img" aria-label="Distribución de gastos confirmados en pesos">'+slices+'</svg><div class="legend">'+legend+'</div></div>':'<p class="muted">No hay gastos en pesos con respaldo bancario para mostrar.</p>')+'</section>';
 }
+function matchesForReview(rs){
+ const key=x=>[dateLabel(x.date), x.currency, x.amount, x.type, clean(x.name)].join('|');
+ const index=items=>{const m=new Map();for(const x of items.filter(y=>['expense','refund'].includes(y.type)&&y.amount>0&&y.name)){const k=key(x);m.set(k,[...(m.get(k)||[]),x]);}return m;};
+ const bank=index(rs.filter(x=>x.source==='banco')),gmail=index(rs.filter(x=>x.source==='gmail'));
+ return [...gmail].flatMap(([k,a])=>a.length===1&&bank.get(k)?.length===1?a:[]);
+}
 function render(){
  document.querySelectorAll('[data-view]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.view===view||(b.dataset.view==='home'&&['moves','fixed','close'].includes(view))));
  const rr=rows.filter(x=>x.month===month).sort((a,b)=>String(b.date).localeCompare(String(a.date)));const ars=totals(rows,month,'ARS'),usd=totals(rows,month,'USD');
@@ -137,29 +175,35 @@ function render(){
  }else if(view==='fixed'){
   const pairs=compare(rows,month,ccy==='OTRA'?'ARS':ccy),c=ccy==='OTRA'?'ARS':ccy;
   const money=x=>x===null?'Sin verificar':fmt(x,c);
-  $('content').innerHTML='<section class="card"><h2>Gastos fijos y recurrentes</h2><p class="muted">Comparación por mes de pago. No confunde un pago de dos facturas con el consumo de un solo período.</p><label>Moneda<select id="fixedCurrency"><option value="ARS">Pesos</option><option value="USD">Dólares</option></select></label><div class="trend colhead"><b>Servicio</b><b>'+esc(monthName(previous(month)))+'</b><b>'+esc(monthName(month))+'</b><b>Cambio</b></div>'+(pairs.map(x=>'<div class="trend"><b>'+esc(x.label)+'</b><span><small>'+esc(monthName(previous(month)))+'</small>'+esc(money(x.before))+'</span><span><small>'+esc(monthName(month))+'</small>'+esc(money(x.now))+'</span><span class="delta">'+(x.delta===null?badge('Sin base comparable',true):badge((x.delta>0?'+':'')+new Intl.NumberFormat('es-AR',{style:'percent',maximumFractionDigits:1}).format(x.delta),x.delta>0))+'</span></div>').join('')||'<p class="muted">Sin datos comparables en esta moneda.</p>')+'</section>';
+  $('content').innerHTML='<section class="card"><h2>Gastos fijos y recurrentes</h2><p class="muted">Comparación por mes de pago según el resumen. No mide consumo; sin factura verificada no se atribuye el pago a un período de servicio.</p><label>Moneda<select id="fixedCurrency"><option value="ARS">Pesos</option><option value="USD">Dólares</option></select></label><div class="trend colhead"><b>Servicio</b><b>'+esc(monthName(previous(month)))+'</b><b>'+esc(monthName(month))+'</b><b>Cambio</b></div>'+(pairs.map(x=>'<div class="trend"><b>'+esc(x.label)+'</b><span><small>'+esc(monthName(previous(month)))+'</small>'+esc(money(x.before))+'</span><span><small>'+esc(monthName(month))+'</small>'+esc(money(x.now))+'</span><span class="delta">'+(x.delta===null?badge('Sin base comparable',true):badge((x.delta>0?'+':'')+new Intl.NumberFormat('es-AR',{style:'percent',maximumFractionDigits:1}).format(x.delta),x.delta>0)+'<small>'+esc((x.now-x.before>0?'+':'')+fmt(x.now-x.before,c))+'</small>')+'</span></div>').join('')||'<p class="muted">Sin datos comparables en esta moneda.</p>')+'</section>';
   $('fixedCurrency').value=c;$('fixedCurrency').onchange=e=>{ccy=e.target.value;render()};
  }else{
   const counted=rr.filter(x=>x.source==='banco').length, pending=rr.filter(x=>x.source!=='banco').length;
-  $('content').innerHTML='<section class="card"><h2>Cierre de '+esc(monthName(month))+'</h2>'+badge('Conciliación no verificada',true)+'<p>'+counted+' movimientos de resumen y '+pending+' avisos o cargas manuales sin enlace verificado en los datos cargados.</p><p class="muted">Para cerrar el mes falta auditar cobertura, resolver cruces y confirmar que el PDF corresponde al período. La vista no escribe ni concilia el banco automáticamente.</p></section>';
+  const candidates=matchesForReview(rr);
+  $('content').innerHTML='<section class="card"><h2>Cierre de '+esc(monthName(month))+'</h2>'+badge('Conciliación no verificada',true)+'<p>'+counted+' movimientos de resumen y '+pending+' avisos o cargas manuales sin enlace verificado en los datos cargados.</p><p class="muted">Para cerrar el mes falta auditar cobertura, resolver cruces y confirmar que el PDF corresponde al período. La vista no escribe ni concilia el banco automáticamente.</p>'+(candidates.length?'<h3>Posibles duplicados</h3><p class="muted">Mismo comercio, fecha, moneda e importe en Gmail y banco. Quedan separados hasta verificar la referencia.</p>'+candidates.map(rowHtml).join(''):'')+'</section>';
  }
  document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>{view=b.dataset.go;render();});
  document.querySelectorAll('[data-done]').forEach(b=>b.onclick=()=>{const t=tasks.find(x=>x.id===b.dataset.done);if(t)t.done=true;render();});
 }
 let dictation=null;
-function changeAdd(){const kind=$('addType').value,isFinancial=['expense','income','refund'].includes(kind);$('financialFields').hidden=!isFinancial;$('timeBlock').hidden=kind!=='event'&&kind!=='task';$('addAmount').required=isFinancial;}
+for(const name of ['Alimentos','Transporte','Sin clasificar','Movimiento interno','Ingresos'])$('addCategory').add(new Option(name,name));
+$('addType').add(new Option('Movimiento interno','internal'));
+for(const name of ['Pix','Débito','Crédito','Visa','Mastercard','Amex'])$('addMethod').add(new Option(name,name));
+const extra=document.createElement('div');extra.hidden=true;extra.className='quickviews';$('voiceStatus').after(extra);
+const resetQuestion=()=>{extra.replaceChildren();extra.hidden=true;};
+function changeAdd(){const kind=$('addType').value,isFinancial=financialKind(kind);$('financialFields').hidden=!isFinancial;$('timeBlock').hidden=kind!=='event'&&kind!=='task';$('addAmount').required=isFinancial;}
 function stopVoice(){dictation?.cancel();dictation=null;}
 function showTranscript(){$('transcriptLabel').hidden=false;$('interpret').hidden=false;}
 function showEntry(){$('entryFields').hidden=false;}
 function fillFromVoice(){
  const line=$('transcript').value.trim();if(!line){$('voiceStatus').textContent='No escuché ningún texto todavía.';return;}
- const v=quickVoice(line);
+ const v=organized(line);
  if(/;|\.\s+\S|\by\s+(?:agend[aá]|record[aá]me|gast[eé]|pagu[eé]|anot[aá])\b/i.test(line)){$('voiceStatus').textContent='En esta demo, dictá una acción por vez. No se guardó nada.';return;}
  $('addType').value=v.kind||'expense';$('addName').value=v.title;$('addDate').value=v.date;$('addTime').value=v.time;
- $('addAmount').value=v.value;$('addCurrency').value=v.currency;$('addMethod').value=v.method;changeAdd();showEntry();
+ $('addAmount').value=v.value;$('addCurrency').value=v.currency;$('addMethod').value=v.method; $('addCategory').value=v.category||'Sin clasificar';changeAdd();showEntry();
  $('voiceStatus').textContent=v.needsReview.length?'Revisá '+v.needsReview.join(', ')+' antes de guardar.':'Revisá la vista previa y confirmá si está bien.';
 }
-$('manual').onclick=()=>{stopVoice();if(!$('addType').value)$('addType').value='expense';changeAdd();showEntry();$('addName').focus?.();};
+$('manual').onclick=()=>{stopVoice();resetQuestion();if(!$('addType').value)$('addType').value='expense';changeAdd();showEntry();$('addName').focus?.();};
 $('interpret').onclick=fillFromVoice;
 $('listen').onclick=()=>{
  if(dictation?.isActive()){dictation.stop(true);return;}
@@ -197,7 +241,7 @@ $('add').onclick=()=>{
  openEntry();
  if(!$('addDialog').open)return;
  $('addType').value='expense';
- $('addCategory').value='Otros';
+ resetQuestion();$('addCategory').value='Sin clasificar';
  enterVoice();
 };
 fillFromVoice=(auto=false)=>{
@@ -205,9 +249,9 @@ fillFromVoice=(auto=false)=>{
  if(!line)return presentVoice();
  const corrected=line.replace(/^(anot[aá](?:me)? )?(gast[eé]|pagu[eé]|compr[eé])\s+[\d\p{L}$., ]{1,40}?\s*[,.;–—]\s*no[,;:]?\s+(?=\d|(?:un|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince|dieci\w+|veinti\w+|veinte|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|ciento|mil)\b)/iu,'$1$2 ');
  if(corrected!==line)$('transcript').value=corrected;
- const v=quickVoice(corrected);
+ resetQuestion();const v=organized(corrected);
  const review=[];
- const financial=['expense','income','refund'].includes(v.kind);
+ const financial=financialKind(v.kind);
  const unclearHour=v.kind==='event'&&(!v.time||(/^0?[1-9]:|^1[0-2]:/.test(v.time)&&!/\b(?:am|pm|de la mañana|de la tarde|de la noche)\b/i.test(corrected)));
  const separate=/[;]|\.\s+\S|\by\s+(?:agend[aá]|record[aá]me|gast[eé]|pagu[eé]|anot[aá])\b/i.test(corrected);
  const unsure=/\b(?:no s[eé]|creo que|(?:m[aá]s o menos)|o tal vez|mejor dicho|perd[oó]n|o eran)\b|[,;]\s*no[,;\s]/i.test(corrected);
@@ -218,21 +262,43 @@ fillFromVoice=(auto=false)=>{
  if(unclearHour)review.push('hora');
  if(financial&&/\d/.test(v.title))review.push('importe o concepto');
  if(unsure)review.push('los datos');
- if(!auto||v.needsReview.length||review.length){
+ const needs=[...new Set([...v.needsReview,...review])];
+ if(auto&&needs.length===0&&v.choices.length>1){ask(v,'¿En qué categoría lo anoto?',v.choices.concat('Sin clasificar'),key=>saveVoice({...v,category:key}));return;}
+ if(auto&&v.kind&&needs.length===1&&['importe','fecha','hora','concepto'].includes(needs[0])){
+   const key={importe:'value',fecha:'date',hora:'time',concepto:'title'}[needs[0]];
+   askValue(v,needs[0],key);return;
+ }
+ if(!auto||needs.length){
    const hold=$('transcript').value;
    if(/\d\.\d/.test(hold))$('transcript').value=hold.replace(/(?<=\d)\.(?=\d{3}\b)/g,'');
    presentVoice();$('transcript').value=hold;
    if(review.length)$('voiceStatus').textContent='Revisá '+[...new Set([...v.needsReview,...review])].join(', ')+' antes de guardar.';
    return;
  }
- const previousId=serial;
+ saveVoice(v);
+};
+function ask(v,label,choices,answer){
+ $('entryFields').hidden=true;
+ $('voiceStatus').textContent=label;extra.hidden=false;
+ for(const key of choices){const b=document.createElement('button');b.type='button';b.className='secondary';b.textContent=key;b.onclick=()=>{resetQuestion();answer(key);};extra.append(b);}
+}
+function askValue(v,field,key){
+ $('entryFields').hidden=true; extra.hidden=false;
+ const label={importe:'¿Cuál fue el importe?',fecha:'¿Qué día?',hora:'¿A qué hora?',concepto:'¿Cuál fue el concepto?'}[field];$('voiceStatus').textContent=label;
+ const input=document.createElement('input');input.setAttribute('aria-label',label);input.type={date:'date',time:'time'}[key]||'text';if(key==='value')input.inputMode='decimal';if(key==='time'&&/^\d\d:\d\d$/.test(v.time))input.value=v.time;
+ const b=document.createElement('button');b.type='button';b.className='secondary';b.textContent='Anotar';
+ b.onclick=()=>{const value=input.value.trim();if(!value||(key==='value'&&!(amount(value)>0))){input.focus();return;}resetQuestion();saveVoice({...v,[key]:value});};
+ input.onkeydown=ev=>{if(ev.key==='Enter'){ev.preventDefault();b.click();}};extra.append(input,b);input.focus();
+}
+function saveVoice(v){
+ const financial=financialKind(v.kind),previousId=serial;
  try{
-   addToDemo({...v,category:financial?'Otros':undefined});
+   addToDemo(v);
    if(serial===previousId)return;
    justAdded='manual-'+serial;
    $('addDialog').close();periods();render();
    const status=$('status');
-   status.textContent=financial?'Anotado en la demo: '+fmt(amount(v.value),v.currency)+' · '+v.title+'. ':v.kind==='event'?'Evento anotado en la demo: '+v.title+'. ':'Anotado en la demo: '+v.title+'. ';
+   status.textContent=financial?'Anotado en la demo: '+fmt(amount(v.value),v.currency)+' · '+v.title+' · '+v.category+'. ':v.kind==='event'?'Evento anotado en la demo: '+v.title+'. ':'Anotado en la demo: '+v.title+'. ';
    const undo=document.createElement('button');
    undo.className='secondary';undo.type='button';undo.textContent='Deshacer';
    const id=justAdded;
@@ -245,5 +311,6 @@ fillFromVoice=(auto=false)=>{
  }catch{
    presentVoice();$('voiceStatus').textContent='Revisá los datos antes de guardar.';
  }
-};
-$('interpret').onclick=()=>fillFromVoice(false);
+}
+$('interpret').textContent='Anotar';
+$('interpret').onclick=()=>{stopVoice();fillFromVoice(true);};
