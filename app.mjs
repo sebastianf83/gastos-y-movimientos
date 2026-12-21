@@ -1,12 +1,33 @@
 import {demo} from './demo.mjs';
 import {interpretVoice} from './voice.mjs';
+// In quick entry, "concept + amount" is an expense unless another intent is explicit.
+function quickVoice(line){
+ const v=interpretVoice(line);
+ if(v.kind && !(v.kind==='expense'&&v.needsReview.includes('importe')) && v.kind!=='note')return v;
+ const text=line.trim().replace(/[.!?]+$/,'').replace(/^(?:(?:anot[aá](?:me)?\s+)?(?:gasto(?: de)?|gast[eé]|pagu[eé]|compr[eé])|anot[aá](?:me)?|eleg[ií])\s+/i,'');
+ if(v.kind==='note'&&/^nota\b/i.test(line))return v;
+ if(/\b(?:entre|aproximadamente|casi|desde|hasta|cada|o)\b|[;!?]|\.\s+\S/i.test(text))return v;
+ const m=text.match(/^(.+?)\s+(?:por\s+)?((?:US\$|USD\s*|\$\s*)?\d[\d.,]*(?:\s+(?:mil|mill[oó]n(?:es)?))?|(?:(?:un[oa]?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince|dieci\w+|veinti\w+|veinte|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|ciento|\w+cientos|quinientos|mil|mill[oó]n(?:es)?|y)\s+)*(?:un[oa]?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince|dieci\w+|veinti\w+|veinte|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|ciento|\w+cientos|quinientos|mil|mill[oó]n(?:es)?))(?:\s+(pesos|d[oó]lares|USD))?(?:\s+(en efectivo))?$/i);
+ if(!m||!/[\p{L}]/u.test(m[1])||/\d|[$,]|^(?:transfer[ií]|transferencia|reuni[oó]n|turno|cumplea[nñ]os|recordatorio|llamar|record[aá]me|agenda|dep[oó]sito|d[eé]bito|cobro)\b/i.test(m[1]))return v;
+ const [,title,rawValue,unit='',method='']=m;
+ const n=rawValue.replace(/^(?:US\$|USD|\$)\s*/i,'');
+ const currency=/^(?:US\$|USD)/i.test(rawValue)||/^d[oó]lares$|^USD$/i.test(unit)?'USD':'ARS';
+ const converted=interpretVoice('Gasté '+n+' en '+title+(method?' '+method:''));
+ return converted.kind==='expense'&&amount(converted.value)>0&&!converted.needsReview.length?{...converted,currency}:v;
+}
 function createDictation({Factory,onText,onFinish,onStatus,onListening=()=>{},setTimer=setTimeout,clearTimer=clearTimeout}){
  let session=null;
  const merged=s=>[...s.pieces,...s.items.values()].map(x=>typeof x==='string'?x:x.text).filter(Boolean).join(' ').trim();
  const clear=s=>{for(const k of ['idle','silence','cap','restart','finish'])if(s[k]!=null){clearTimer(s[k]);s[k]=null;}};
  function finish(s,submit){if(session!==s||s.closed)return;s.closed=true;clear(s);const text=merged(s);session=null;onListening(false);if(submit&&text)onFinish(text,{final:!s.hadInterim&&[...s.items.values()].every(x=>x.final)});else if(submit)onStatus('No se detectó voz.');}
- function stop(submit=true){const s=session;if(!s||s.closing)return;s.closing=true;s.submit=submit;clear(s);s.finish=setTimer(()=>finish(s,submit),650);if(!submit){try{s.rec?.abort()}catch{}finish(s,false);return;}try{if(s.rec)s.rec.stop();else finish(s,true);}catch{finish(s,true);}}
- function armSilence(s){if(s.silence!=null)clearTimer(s.silence);s.silence=setTimer(()=>{if(session===s)stop(true);},3400);}
+ function stop(submit=true){const s=session;if(!s||s.closing)return;s.closing=true;s.submit=submit;clear(s);s.finish=setTimer(()=>finish(s,submit),420);if(!submit){try{s.rec?.abort()}catch{}finish(s,false);return;}try{if(s.rec)s.rec.stop();else finish(s,true);}catch{finish(s,true);}}
+ function armSilence(s,afterSpeech=false){
+  if(s.silence!=null)clearTimer(s.silence);
+  const text=merged(s), parsed=quickVoice(text);
+  const ready=parsed.kind&&!parsed.needsReview.length && (parsed.kind!=='event'||parsed.time);
+  const delay=ready?(afterSpeech?800:1350):(afterSpeech?1450:2200);
+  s.silence=setTimer(()=>{s.silence=null;if(session===s)stop(true);},delay);
+ }
  function startCycle(s){
   if(session!==s||s.closing)return;
   let rec;
@@ -20,7 +41,8 @@ function createDictation({Factory,onText,onFinish,onStatus,onListening=()=>{},se
    if(s.idle!=null){clearTimer(s.idle);s.idle=null;}
    onText(merged(s));if(!s.closing)armSilence(s);
   };
-  rec.onspeechend=()=>{if(session===s&&!s.closing&&merged(s))armSilence(s);};
+  rec.onspeechstart=()=>{if(session===s&&s.rec===rec&&!s.closing&&s.silence!=null){clearTimer(s.silence);s.silence=null;}};
+  rec.onspeechend=()=>{if(session===s&&s.rec===rec&&!s.closing&&merged(s))armSilence(s,true);};
   rec.onerror=e=>{
    if(session!==s||s.rec!==rec||s.closing)return;
    if(e.error==='no-speech')return;
@@ -35,6 +57,8 @@ function createDictation({Factory,onText,onFinish,onStatus,onListening=()=>{},se
    const batch=[...s.items.values()].map(x=>x.text).filter(Boolean).join(' ');
    if(batch){s.pieces.push(batch);s.hadInterim ||= [...s.items.values()].some(x=>!x.final);}
    s.items.clear();onText(merged(s));
+   const ready=quickVoice(merged(s));
+   if(batch&&!s.hadInterim&&ready.kind&&!ready.needsReview.length){if(s.silence==null)armSilence(s,true);return;}
    if(s.cycles>=4){stop(true);return;}
    s.restart=setTimer(()=>{s.restart=null;startCycle(s);},150);
   };
@@ -129,9 +153,9 @@ function showTranscript(){$('transcriptLabel').hidden=false;$('interpret').hidde
 function showEntry(){$('entryFields').hidden=false;}
 function fillFromVoice(){
  const line=$('transcript').value.trim();if(!line){$('voiceStatus').textContent='No escuché ningún texto todavía.';return;}
- const v=interpretVoice(line);
+ const v=quickVoice(line);
  if(/;|\.\s+\S|\by\s+(?:agend[aá]|record[aá]me|gast[eé]|pagu[eé]|anot[aá])\b/i.test(line)){$('voiceStatus').textContent='En esta demo, dictá una acción por vez. No se guardó nada.';return;}
- $('addType').value=v.kind||'';$('addName').value=v.title;$('addDate').value=v.date;$('addTime').value=v.time;
+ $('addType').value=v.kind||'expense';$('addName').value=v.title;$('addDate').value=v.date;$('addTime').value=v.time;
  $('addAmount').value=v.value;$('addCurrency').value=v.currency;$('addMethod').value=v.method;changeAdd();showEntry();
  $('voiceStatus').textContent=v.needsReview.length?'Revisá '+v.needsReview.join(', ')+' antes de guardar.':'Revisá la vista previa y confirmá si está bien.';
 }
@@ -181,7 +205,7 @@ fillFromVoice=(auto=false)=>{
  if(!line)return presentVoice();
  const corrected=line.replace(/^(anot[aá](?:me)? )?(gast[eé]|pagu[eé]|compr[eé])\s+[\d\p{L}$., ]{1,40}?\s*[,.;–—]\s*no[,;:]?\s+(?=\d|(?:un|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince|dieci\w+|veinti\w+|veinte|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|ciento|mil)\b)/iu,'$1$2 ');
  if(corrected!==line)$('transcript').value=corrected;
- const v=interpretVoice(corrected);
+ const v=quickVoice(corrected);
  const review=[];
  const financial=['expense','income','refund'].includes(v.kind);
  const unclearHour=v.kind==='event'&&(!v.time||(/^0?[1-9]:|^1[0-2]:/.test(v.time)&&!/\b(?:am|pm|de la mañana|de la tarde|de la noche)\b/i.test(corrected)));
